@@ -1,0 +1,96 @@
+services:
+  mock1:
+    build:
+      context: ./mock_backend
+    environment:
+      BACKEND_NAME: mock1
+      OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+      TOKEN_DELAY_MS: "40"
+      FAIL_RATE: "0"
+
+  mock2:
+    build:
+      context: ./mock_backend
+    environment:
+      BACKEND_NAME: mock2
+      OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+      TOKEN_DELAY_MS: "40"
+      FAIL_RATE: "0"
+
+  mock3:
+    build:
+      context: ./mock_backend
+    environment:
+      BACKEND_NAME: mock3
+      OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+      TOKEN_DELAY_MS: "80"
+      FAIL_RATE: "0"
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redisinsight:
+    image: redis/redisinsight:latest
+    ports:
+      - "127.0.0.1:5540:5540"
+    volumes:
+      - redisinsight_data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rf
+      POSTGRES_PASSWORD: rf
+      POSTGRES_DB: routeforge
+    ports:
+        - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rf -d routeforge"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    build:
+      context: ./gateway
+    ports:
+      - "9000:9000"
+    environment:
+      BACKENDS: "http://mock1:8000,http://mock2:8000,http://mock3:8000"
+      REDIS_URL: "redis://redis:6379/0"
+      DATABASE_URL: "postgresql://rf:rf@postgres:5432/routeforge"
+    depends_on:
+      mock1:
+        condition: service_started
+      mock2:
+        condition: service_started
+      mock3:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      GATEWAY_INTERNAL_URL: "http://gateway:9000"
+    depends_on:
+      gateway:
+        condition: service_started
+
+volumes:
+  redisinsight_data:
