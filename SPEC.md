@@ -110,6 +110,7 @@ A basic proxy; no auth or limits yet.
 
 ### Step 8: Health checks, circuit breaker, failover (circuit.py)
 - Per-backend states: CLOSED, OPEN, HALF_OPEN.
+- Store circuit state and half-open probe ownership in Redis atomically.
 - Open after N consecutive failures (default 5), stay OPEN for a cooldown
   (default 10s), then HALF_OPEN allows 1 probe request. Success closes the
   circuit; failure re-opens it.

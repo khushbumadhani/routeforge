@@ -3,7 +3,7 @@ import secrets
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import asyncpg
 import httpx
@@ -17,6 +17,7 @@ from starlette.background import BackgroundTask
 
 from auth import Tenant, require_tenant
 from config import DATABASE_URL, REDIS_URL, ROUTING_STRATEGY, load_backends
+from circuit import CircuitBreaker, CircuitLease, MAX_BACKEND_RETRIES
 from db import hash_api_key, initialize_database
 from ratelimit import consume_request_token
 from router import (
@@ -136,6 +137,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.redis_client = redis_client
         app.state.db_pool = db_pool
         app.state.backend_pool = backend_pool
+        app.state.circuit_breaker = CircuitBreaker(redis_client)
         health_monitor = asyncio.create_task(
             monitor_backend_health(backend_pool, http_client)
         )
@@ -186,6 +188,27 @@ def upstream_headers(upstream: httpx.Response, backend: str) -> dict[str, str]:
     if content_type:
         headers["content-type"] = content_type
     return headers
+
+
+async def finish_backend_attempt(
+    upstream: httpx.Response | None,
+    backend_lease: BackendLease,
+    circuit_lease: CircuitLease,
+    outcome: Literal["success", "failure", "abandon"],
+) -> None:
+    try:
+        if upstream is not None:
+            await upstream.aclose()
+    finally:
+        try:
+            if outcome == "success":
+                await circuit_lease.succeed()
+            elif outcome == "failure":
+                await circuit_lease.fail()
+            else:
+                await circuit_lease.abandon()
+        finally:
+            await backend_lease.release()
 
 
 @app.exception_handler(HTTPException)
@@ -366,147 +389,378 @@ async def chat_completions(
 
     client: httpx.AsyncClient = request.app.state.http_client
     backend_pool: BackendPool = request.app.state.backend_pool
+    circuit_breaker: CircuitBreaker = request.app.state.circuit_breaker
     attempted: set[str] = set()
+    skipped: set[str] = set()
     last_error: tuple[str, str, str, int] | None = None
-    upstream: httpx.Response | None = None
-    backend: str | None = None
-    backend_lease: BackendLease | None = None
+    stream_attempt: tuple[
+        httpx.Response,
+        str,
+        BackendLease,
+        CircuitLease,
+        AsyncIterator[bytes],
+        bytes,
+    ] | None = None
+    max_attempts = min(len(BACKENDS), MAX_BACKEND_RETRIES + 1)
+    attempt_count = 0
 
     health_snapshot = await backend_pool.health_snapshot()
     if not any(health_snapshot.values()):
         await backend_pool.refresh_health(client)
 
-    while len(attempted) < len(BACKENDS):
+    while attempt_count < max_attempts:
         try:
+            healthy = await backend_pool.healthy_backends(attempted | skipped)
+            candidates = await circuit_breaker.eligible_backends(healthy)
             if ROUTING_STRATEGY == "least_inflight":
-                candidates = await backend_pool.healthy_backends(attempted)
                 backend = await acquire_least_in_flight(redis_client, candidates)
             else:
-                backend = await backend_pool.next_healthy(attempted)
+                excluded = set(BACKENDS).difference(candidates)
+                backend = await backend_pool.next_healthy(excluded)
                 if backend is not None:
                     await increment_in_flight(redis_client, backend)
         except RedisError:
             return error_response(
-                "Backend routing state is unavailable",
+                "Backend routing or circuit-breaker state is unavailable",
                 "service_unavailable_error",
-                "routing_unavailable",
+                "routing_state_unavailable",
                 503,
             )
 
         if backend is None:
             break
-        attempted.add(backend)
         backend_lease = BackendLease(redis_client, backend)
-        retained_lease = False
-        upstream = None
+        try:
+            circuit_lease = await circuit_breaker.try_acquire(backend)
+        except asyncio.CancelledError:
+            await backend_lease.release()
+            raise
+        except RedisError:
+            await backend_lease.release()
+            return error_response(
+                "Circuit-breaker state is unavailable",
+                "service_unavailable_error",
+                "circuit_breaker_unavailable",
+                503,
+            )
+
+        if circuit_lease is None:
+            skipped.add(backend)
+            await backend_lease.release()
+            continue
+
+        attempted.add(backend)
+        attempt_count += 1
 
         try:
+            upstream_request = client.build_request(
+                "POST",
+                f"{backend}/v1/chat/completions",
+                json=request_body.model_dump(),
+                headers={"accept": request.headers.get("accept", "*/*")},
+            )
+            upstream = await client.send(upstream_request, stream=True)
+        except asyncio.CancelledError:
+            await finish_backend_attempt(
+                None,
+                backend_lease,
+                circuit_lease,
+                "abandon",
+            )
+            raise
+        except httpx.TimeoutException:
+            await backend_pool.mark_unhealthy(backend)
             try:
-                upstream_request = client.build_request(
-                    "POST",
-                    f"{backend}/v1/chat/completions",
-                    json=request_body.model_dump(),
-                    headers={"accept": request.headers.get("accept", "*/*")},
+                await finish_backend_attempt(
+                    None,
+                    backend_lease,
+                    circuit_lease,
+                    "failure",
                 )
-                upstream = await client.send(upstream_request, stream=True)
-            except httpx.TimeoutException:
-                await backend_pool.mark_unhealthy(backend)
-                last_error = (
-                    "The backend request timed out",
-                    "upstream_error",
-                    "upstream_timeout",
-                    504,
+            except RedisError:
+                return error_response(
+                    "Circuit-breaker state is unavailable",
+                    "service_unavailable_error",
+                    "circuit_breaker_unavailable",
+                    503,
                 )
-            except httpx.HTTPError:
-                await backend_pool.mark_unhealthy(backend)
-                last_error = (
-                    "Could not connect to the backend",
-                    "upstream_error",
-                    "upstream_connection_error",
-                    502,
+            last_error = (
+                "The backend request timed out",
+                "upstream_error",
+                "upstream_timeout",
+                504,
+            )
+            continue
+        except httpx.HTTPError:
+            await backend_pool.mark_unhealthy(backend)
+            try:
+                await finish_backend_attempt(
+                    None,
+                    backend_lease,
+                    circuit_lease,
+                    "failure",
                 )
-
-            if upstream is not None and upstream.status_code >= 500:
-                status_code = upstream.status_code
-                await upstream.aclose()
-                await backend_pool.mark_unhealthy(backend)
-                upstream = None
-                last_error = (
-                    "The backend returned a server error",
-                    "upstream_error",
-                    "upstream_server_error",
-                    status_code,
+            except RedisError:
+                return error_response(
+                    "Circuit-breaker state is unavailable",
+                    "service_unavailable_error",
+                    "circuit_breaker_unavailable",
+                    503,
                 )
-            elif upstream is not None:
-                retained_lease = True
-                break
-        finally:
-            if not retained_lease:
-                await backend_lease.release()
+            last_error = (
+                "Could not connect to the backend",
+                "upstream_error",
+                "upstream_connection_error",
+                502,
+            )
+            continue
 
-    if upstream is None or backend is None or backend_lease is None:
-        if last_error is not None:
-            return error_response(*last_error)
-        return error_response(
-            "No healthy backends are available",
-            "upstream_error",
-            "no_healthy_backends",
-            503,
-        )
+        if upstream.status_code >= 500:
+            status_code = upstream.status_code
+            await backend_pool.mark_unhealthy(backend)
+            try:
+                await finish_backend_attempt(
+                    upstream,
+                    backend_lease,
+                    circuit_lease,
+                    "failure",
+                )
+            except RedisError:
+                return error_response(
+                    "Circuit-breaker state is unavailable",
+                    "service_unavailable_error",
+                    "circuit_breaker_unavailable",
+                    503,
+                )
+            last_error = (
+                "The backend returned a server error",
+                "upstream_error",
+                "upstream_server_error",
+                status_code,
+            )
+            continue
 
-    selected_lease = backend_lease
-
-    if not request_body.stream:
-        try:
+        if not request_body.stream:
             try:
                 content = await upstream.aread()
+            except asyncio.CancelledError:
+                await finish_backend_attempt(
+                    upstream,
+                    backend_lease,
+                    circuit_lease,
+                    "abandon",
+                )
+                raise
             except httpx.TimeoutException:
                 await backend_pool.mark_unhealthy(backend)
-                return error_response(
+                try:
+                    await finish_backend_attempt(
+                        upstream,
+                        backend_lease,
+                        circuit_lease,
+                        "failure",
+                    )
+                except RedisError:
+                    return error_response(
+                        "Circuit-breaker state is unavailable",
+                        "service_unavailable_error",
+                        "circuit_breaker_unavailable",
+                        503,
+                    )
+                last_error = (
                     "The backend response timed out",
                     "upstream_error",
                     "upstream_timeout",
                     504,
-                    headers={"X-RouteForge-Backend": backend},
                 )
+                continue
             except httpx.HTTPError:
                 await backend_pool.mark_unhealthy(backend)
-                return error_response(
+                try:
+                    await finish_backend_attempt(
+                        upstream,
+                        backend_lease,
+                        circuit_lease,
+                        "failure",
+                    )
+                except RedisError:
+                    return error_response(
+                        "Circuit-breaker state is unavailable",
+                        "service_unavailable_error",
+                        "circuit_breaker_unavailable",
+                        503,
+                    )
+                last_error = (
                     "Could not read the backend response",
                     "upstream_error",
                     "upstream_read_error",
                     502,
-                    headers={"X-RouteForge-Backend": backend},
                 )
+                continue
+
             status_code = upstream.status_code
             headers = upstream_headers(upstream, backend)
+            try:
+                await finish_backend_attempt(
+                    upstream,
+                    backend_lease,
+                    circuit_lease,
+                    "success",
+                )
+            except RedisError:
+                return error_response(
+                    "Circuit-breaker state is unavailable",
+                    "service_unavailable_error",
+                    "circuit_breaker_unavailable",
+                    503,
+                )
             return Response(
                 content=content,
                 status_code=status_code,
                 headers=headers,
             )
-        finally:
+
+        stream_iterator = upstream.aiter_raw()
+        try:
+            first_chunk = await stream_iterator.__anext__()
+        except StopAsyncIteration:
+            status_code = upstream.status_code
+            headers = upstream_headers(upstream, backend)
             try:
-                await upstream.aclose()
+                await finish_backend_attempt(
+                    upstream,
+                    backend_lease,
+                    circuit_lease,
+                    "success",
+                )
+            except RedisError:
+                return error_response(
+                    "Circuit-breaker state is unavailable",
+                    "service_unavailable_error",
+                    "circuit_breaker_unavailable",
+                    503,
+                )
+            return Response(content=b"", status_code=status_code, headers=headers)
+        except asyncio.CancelledError:
+            await finish_backend_attempt(
+                upstream,
+                backend_lease,
+                circuit_lease,
+                "abandon",
+            )
+            raise
+        except httpx.TimeoutException:
+            await backend_pool.mark_unhealthy(backend)
+            try:
+                await finish_backend_attempt(
+                    upstream,
+                    backend_lease,
+                    circuit_lease,
+                    "failure",
+                )
+            except RedisError:
+                return error_response(
+                    "Circuit-breaker state is unavailable",
+                    "service_unavailable_error",
+                    "circuit_breaker_unavailable",
+                    503,
+                )
+            last_error = (
+                "The backend timed out before streaming began",
+                "upstream_error",
+                "upstream_timeout",
+                504,
+            )
+            continue
+        except httpx.HTTPError:
+            await backend_pool.mark_unhealthy(backend)
+            try:
+                await finish_backend_attempt(
+                    upstream,
+                    backend_lease,
+                    circuit_lease,
+                    "failure",
+                )
+            except RedisError:
+                return error_response(
+                    "Circuit-breaker state is unavailable",
+                    "service_unavailable_error",
+                    "circuit_breaker_unavailable",
+                    503,
+                )
+            last_error = (
+                "The backend stream failed before it started",
+                "upstream_error",
+                "upstream_stream_error",
+                502,
+            )
+            continue
+
+        stream_attempt = (
+            upstream,
+            backend,
+            backend_lease,
+            circuit_lease,
+            stream_iterator,
+            first_chunk,
+        )
+        break
+
+    if stream_attempt is None:
+        if last_error is not None:
+            return error_response(*last_error)
+        return error_response(
+            "No backends are currently available",
+            "upstream_error",
+            "no_healthy_backends",
+            503,
+        )
+
+    (
+        upstream,
+        backend,
+        backend_lease,
+        circuit_lease,
+        stream_iterator,
+        first_chunk,
+    ) = stream_attempt
+    cleanup_lock = asyncio.Lock()
+    stream_cleaned = False
+
+    async def cleanup_stream() -> None:
+        nonlocal stream_cleaned
+        async with cleanup_lock:
+            if stream_cleaned:
+                return
+            stream_cleaned = True
+            try:
+                await circuit_lease.abandon()
             finally:
-                await selected_lease.release()
+                try:
+                    await upstream.aclose()
+                finally:
+                    await backend_lease.release()
 
     async def relay_chunks() -> AsyncIterator[bytes]:
         try:
-            async for chunk in upstream.aiter_raw():
+            yield first_chunk
+            async for chunk in stream_iterator:
                 yield chunk
         except httpx.HTTPError:
             await backend_pool.mark_unhealthy(backend)
-            raise
+            await circuit_lease.fail()
+            yield (
+                b'data: {"error":{"message":"The backend stream failed.",'
+                b'"type":"upstream_error","code":"upstream_stream_error"}}\n\n'
+            )
+        else:
+            await circuit_lease.succeed()
         finally:
-            try:
-                await upstream.aclose()
-            finally:
-                await selected_lease.release()
+            await cleanup_stream()
 
     return StreamingResponse(
         relay_chunks(),
         status_code=upstream.status_code,
         headers=upstream_headers(upstream, backend),
-        background=BackgroundTask(selected_lease.release),
+        background=BackgroundTask(cleanup_stream),
     )
