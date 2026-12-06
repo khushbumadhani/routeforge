@@ -101,11 +101,12 @@ A basic proxy; no auth or limits yet.
   streamed chunks.
 
 ### Step 7: Least-in-flight routing (router.py)
-- In-flight counter per backend in Redis: inflight:{backend}.
-- INCR before forwarding; DECR in a `finally` block (also on client disconnect
-  and errors).
+- Store per-backend in-flight counts in the Redis hash
+  `gateway:backend:inflight`, keyed by backend URL.
+- Atomically select and increment the least-busy healthy backend; rotate ties.
+- Decrement in a `finally` block (also on client disconnect and errors).
 - Strategy interface so round-robin can be swapped in for benchmarking
-  (env ROUTING_STRATEGY=least_inflight|round_robin).
+  (env ROUTING_STRATEGY=least_inflight|round_robin; default: least_inflight).
 
 ### Step 8: Health checks, circuit breaker, failover (circuit.py)
 - Per-backend states: CLOSED, OPEN, HALF_OPEN.

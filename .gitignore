@@ -11,3 +11,5 @@ venv/
 !.env.example
 
 .DS_Store
+routing-results.txt
+test-routing.ps1

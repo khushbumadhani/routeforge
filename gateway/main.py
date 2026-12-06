@@ -13,11 +13,17 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+from starlette.background import BackgroundTask
 
 from auth import Tenant, require_tenant
-from config import DATABASE_URL, REDIS_URL, load_backends
+from config import DATABASE_URL, REDIS_URL, ROUTING_STRATEGY, load_backends
 from db import hash_api_key, initialize_database
 from ratelimit import consume_request_token
+from router import (
+    BackendLease,
+    acquire_least_in_flight,
+    increment_in_flight,
+)
 
 
 BACKENDS = load_backends()
@@ -62,6 +68,14 @@ class BackendPool:
                 if self._healthy[backend] and backend not in excluded:
                     return backend
         return None
+
+    async def healthy_backends(self, excluded: set[str]) -> tuple[str, ...]:
+        async with self._lock:
+            return tuple(
+                backend
+                for backend in self.backends
+                if self._healthy[backend] and backend not in excluded
+            )
 
     async def mark_unhealthy(self, backend: str) -> None:
         async with self._lock:
@@ -356,58 +370,81 @@ async def chat_completions(
     last_error: tuple[str, str, str, int] | None = None
     upstream: httpx.Response | None = None
     backend: str | None = None
+    backend_lease: BackendLease | None = None
 
     health_snapshot = await backend_pool.health_snapshot()
     if not any(health_snapshot.values()):
         await backend_pool.refresh_health(client)
 
     while len(attempted) < len(BACKENDS):
-        backend = await backend_pool.next_healthy(attempted)
+        try:
+            if ROUTING_STRATEGY == "least_inflight":
+                candidates = await backend_pool.healthy_backends(attempted)
+                backend = await acquire_least_in_flight(redis_client, candidates)
+            else:
+                backend = await backend_pool.next_healthy(attempted)
+                if backend is not None:
+                    await increment_in_flight(redis_client, backend)
+        except RedisError:
+            return error_response(
+                "Backend routing state is unavailable",
+                "service_unavailable_error",
+                "routing_unavailable",
+                503,
+            )
+
         if backend is None:
             break
         attempted.add(backend)
-        upstream_request = client.build_request(
-            "POST",
-            f"{backend}/v1/chat/completions",
-            json=request_body.model_dump(),
-            headers={"accept": request.headers.get("accept", "*/*")},
-        )
+        backend_lease = BackendLease(redis_client, backend)
+        retained_lease = False
+        upstream = None
 
         try:
-            upstream = await client.send(upstream_request, stream=True)
-        except httpx.TimeoutException:
-            await backend_pool.mark_unhealthy(backend)
-            last_error = (
-                "The backend request timed out",
-                "upstream_error",
-                "upstream_timeout",
-                504,
-            )
-        except httpx.HTTPError:
-            await backend_pool.mark_unhealthy(backend)
-            last_error = (
-                "Could not connect to the backend",
-                "upstream_error",
-                "upstream_connection_error",
-                502,
-            )
+            try:
+                upstream_request = client.build_request(
+                    "POST",
+                    f"{backend}/v1/chat/completions",
+                    json=request_body.model_dump(),
+                    headers={"accept": request.headers.get("accept", "*/*")},
+                )
+                upstream = await client.send(upstream_request, stream=True)
+            except httpx.TimeoutException:
+                await backend_pool.mark_unhealthy(backend)
+                last_error = (
+                    "The backend request timed out",
+                    "upstream_error",
+                    "upstream_timeout",
+                    504,
+                )
+            except httpx.HTTPError:
+                await backend_pool.mark_unhealthy(backend)
+                last_error = (
+                    "Could not connect to the backend",
+                    "upstream_error",
+                    "upstream_connection_error",
+                    502,
+                )
 
-        if upstream is not None and upstream.status_code >= 500:
-            status_code = upstream.status_code
-            await upstream.aclose()
-            await backend_pool.mark_unhealthy(backend)
-            upstream = None
-            last_error = (
-                "The backend returned a server error",
-                "upstream_error",
-                "upstream_server_error",
-                status_code,
-            )
-            continue
-        if upstream is not None:
-            break
+            if upstream is not None and upstream.status_code >= 500:
+                status_code = upstream.status_code
+                await upstream.aclose()
+                await backend_pool.mark_unhealthy(backend)
+                upstream = None
+                last_error = (
+                    "The backend returned a server error",
+                    "upstream_error",
+                    "upstream_server_error",
+                    status_code,
+                )
+            elif upstream is not None:
+                retained_lease = True
+                break
+        finally:
+            if not retained_lease:
+                await backend_lease.release()
 
-    if upstream is None or backend is None:
+    if upstream is None or backend is None or backend_lease is None:
         if last_error is not None:
             return error_response(*last_error)
         return error_response(
@@ -417,37 +454,42 @@ async def chat_completions(
             503,
         )
 
+    selected_lease = backend_lease
+
     if not request_body.stream:
         try:
-            content = await upstream.aread()
-        except httpx.TimeoutException:
-            await backend_pool.mark_unhealthy(backend)
-            await upstream.aclose()
-            return error_response(
-                "The backend response timed out",
-                "upstream_error",
-                "upstream_timeout",
-                504,
-                headers={"X-RouteForge-Backend": backend},
+            try:
+                content = await upstream.aread()
+            except httpx.TimeoutException:
+                await backend_pool.mark_unhealthy(backend)
+                return error_response(
+                    "The backend response timed out",
+                    "upstream_error",
+                    "upstream_timeout",
+                    504,
+                    headers={"X-RouteForge-Backend": backend},
+                )
+            except httpx.HTTPError:
+                await backend_pool.mark_unhealthy(backend)
+                return error_response(
+                    "Could not read the backend response",
+                    "upstream_error",
+                    "upstream_read_error",
+                    502,
+                    headers={"X-RouteForge-Backend": backend},
+                )
+            status_code = upstream.status_code
+            headers = upstream_headers(upstream, backend)
+            return Response(
+                content=content,
+                status_code=status_code,
+                headers=headers,
             )
-        except httpx.HTTPError:
-            await backend_pool.mark_unhealthy(backend)
-            await upstream.aclose()
-            return error_response(
-                "Could not read the backend response",
-                "upstream_error",
-                "upstream_read_error",
-                502,
-                headers={"X-RouteForge-Backend": backend},
-            )
-        status_code = upstream.status_code
-        headers = upstream_headers(upstream, backend)
-        await upstream.aclose()
-        return Response(
-            content=content,
-            status_code=status_code,
-            headers=headers,
-        )
+        finally:
+            try:
+                await upstream.aclose()
+            finally:
+                await selected_lease.release()
 
     async def relay_chunks() -> AsyncIterator[bytes]:
         try:
@@ -457,10 +499,14 @@ async def chat_completions(
             await backend_pool.mark_unhealthy(backend)
             raise
         finally:
-            await upstream.aclose()
+            try:
+                await upstream.aclose()
+            finally:
+                await selected_lease.release()
 
     return StreamingResponse(
         relay_chunks(),
         status_code=upstream.status_code,
         headers=upstream_headers(upstream, backend),
+        background=BackgroundTask(selected_lease.release),
     )

@@ -6,6 +6,11 @@ DATABASE_URL = os.getenv(
     "DATABASE_URL",
     "postgresql://rf:rf@localhost:5432/routeforge",
 )
+ROUTING_STRATEGY = os.getenv("ROUTING_STRATEGY", "least_inflight").strip().lower()
+if ROUTING_STRATEGY not in {"least_inflight", "round_robin"}:
+    raise ValueError(
+        "ROUTING_STRATEGY must be 'least_inflight' or 'round_robin'"
+    )
 
 
 def load_backends() -> tuple[str, ...]:

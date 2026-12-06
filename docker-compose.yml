@@ -69,6 +69,7 @@ services:
       BACKENDS: "http://mock1:8000,http://mock2:8000,http://mock3:8000"
       REDIS_URL: "redis://redis:6379/0"
       DATABASE_URL: "postgresql://rf:rf@postgres:5432/routeforge"
+      ROUTING_STRATEGY: ${ROUTING_STRATEGY:-least_inflight}
     depends_on:
       mock1:
         condition: service_started
